@@ -1,0 +1,5 @@
+# Paste the source and backup folders from Windows File Explorer after the equals sign.
+# Leave report_dir blank to use 02-Reports.
+source_root=
+backup_root=
+report_dir=
