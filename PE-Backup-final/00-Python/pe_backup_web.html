@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PE Backup</title>
+<style>
+body { font: 16px system-ui; margin: 2rem auto; padding: 0 1rem; max-width: 72rem; color: #172348; }
+button, input { font: inherit; }
+button { cursor: pointer; padding: .4rem .7rem; }
+button:disabled { cursor: default; }
+table { width: 100%; border-collapse: collapse; text-align: left; }
+th, td { border-bottom: 1px solid #d9e0e8; padding: .55rem; overflow-wrap: anywhere; }
+thead { background: #eef4f8; }
+.actions, section { margin: 1rem 0; }
+progress { width: min(100%, 32rem); display: block; margin-top: .4rem; }
+#messages { white-space: pre-wrap; overflow-wrap: anywhere; }
+#results { margin-bottom: 2rem; }
+.folder { display: inline-flex; align-items: baseline; gap: .35rem; border: 0; padding: 0;
+  background: transparent; color: inherit; text-align: left; }
+.folder:hover .folder-name { text-decoration: underline; }
+.folder-indicator { flex: 0 0 .85em; text-align: center; }
+.folder-message { color: #4b5872; }
+input[type="search"] { width: min(100%, 25rem); box-sizing: border-box; padding: .4rem .6rem; }
+</style>
+</head>
+<body>
+<h1>PE Backup</h1>
+<p id="folder-help">Click a folder name to see its contents. Checking a folder selects everything inside it.</p>
+<p><label for="source-search">Search source level</label>
+  <input id="source-search" type="search" placeholder="File or folder name"></p>
+<table aria-label="Source files and folders" aria-describedby="folder-help">
+<thead><tr><th scope="col">Select</th><th scope="col">Name</th><th scope="col">Source size</th><th scope="col">Backup size</th><th scope="col">Status</th></tr></thead>
+<tbody id="entries"></tbody>
+</table>
+<div class="actions">
+  <span id="selection"></span>
+  <button id="clear" disabled>Clear selection</button>
+  <button id="scan" disabled>Scan</button>
+  <button id="copy" disabled>Copy</button>
+</div>
+<section id="activity" aria-label="Operation progress" hidden>
+  <span id="message" role="status"></span>
+  <span id="detail"></span>
+  <progress id="progress" aria-label="Operation progress"></progress>
+</section>
+<p id="messages" role="status"></p>
+<section id="results" hidden>
+  <h2>Scan results</h2>
+  <table>
+    <thead><tr><th scope="col">Path</th><th scope="col">Source size</th><th scope="col">Backup size</th><th scope="col">Status</th></tr></thead>
+    <tbody id="summaries"></tbody>
+  </table>
+  <p><a href="/index.html" target="_blank" rel="noopener">Detailed report</a> ·
+  <a href="/report.csv" download>Summary CSV</a> · <a href="/file_report.csv" download>File CSV</a> ·
+  <a href="/report.json" download>JSON</a></p>
+</section>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const selection = new Set();
+const statuses = {MATCH: "Match", DIFFERENT: "Different", NOT_BACKED_UP: "Not backed up"};
+const folders = new Map();
+const expanded = new Set();
+const searches = new Map();
+let rows = new Map();
+let snapshot = null;
+let busy = false;
+
+async function request(url, options) {
+  const response = await fetch(url, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || response.statusText);
+  return data;
+}
+
+function size(bytes) {
+  if (bytes == null) return "—";
+  if (bytes < 1024) return bytes.toLocaleString() + " B";
+  const power = Math.min(4, Math.floor(Math.log(bytes) / Math.log(1024)));
+  return (bytes / 1024 ** power).toLocaleString(undefined, {maximumFractionDigits: 2})
+    + " " + ["B", "KiB", "MiB", "GiB", "TiB"][power];
+}
+
+function addCell(row, value) {
+  const cell = row.insertCell();
+  if (typeof value === "string") cell.textContent = value;
+  else cell.append(value);
+  return cell;
+}
+
+function addResult(row, result) {
+  for (const key of ["source", "backup"]) {
+    const cell = addCell(row, size(result?.[key]));
+    if (result?.[key] != null) cell.title = result[key].toLocaleString() + " bytes";
+  }
+  addCell(row, statuses[result?.status] || "Not scanned");
+}
+
+function updateButtons() {
+  byId("selection").textContent = selection.size.toLocaleString() + " selected";
+  byId("clear").disabled = busy || !selection.size;
+  byId("scan").disabled = busy || !selection.size;
+  byId("copy").disabled = busy || !snapshot;
+  for (const checkbox of byId("entries").querySelectorAll('input[type="checkbox"]')) checkbox.disabled = busy;
+}
+
+function selectChanged() {
+  snapshot = null;
+  updateButtons();
+}
+
+function searchFolder(path, input) {
+  searches.set(path, input.value);
+  renderFolder();
+}
+
+function branchCell(body, depth, text) {
+  const cell = addCell(body.insertRow(), text);
+  cell.colSpan = 5;
+  cell.style.paddingInlineStart = (0.55 + depth * 1.25) + "rem";
+  return cell;
+}
+
+function renderBranch(body, folder, depth, focused) {
+  const state = folders.get(folder);
+  if (!state || state.error) {
+    branchCell(body, depth, state?.error || "Loading folder…").className = "folder-message";
+    return;
+  }
+  const query = searches.get(folder) || "";
+  if (folder) {
+    const input = document.createElement("input");
+    input.type = "search";
+    input.dataset.searchPath = folder;
+    input.value = query;
+    input.placeholder = "Search in " + folder.split("/").at(-1);
+    input.setAttribute("aria-label", "Search names in " + folder);
+    input.oninput = () => searchFolder(folder, input);
+    branchCell(body, depth, input);
+    if (focused?.dataset.searchPath === folder) {
+      input.focus({preventScroll: true});
+      input.setSelectionRange(focused.selectionStart, focused.selectionEnd, focused.selectionDirection);
+    }
+  }
+  const term = query.trim().toLowerCase();
+  const items = term ? state.items.filter(entry => entry.name.toLowerCase().includes(term)) : state.items;
+  if (!items.length) {
+    branchCell(body, depth, state.items.length ? "No matching names at this level." : "This folder is empty.")
+      .className = "folder-message";
+    return;
+  }
+  for (const entry of items) {
+    const path = folder ? folder + "/" + entry.name : entry.name;
+    const row = body.insertRow();
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.dataset.path = path;
+    checkbox.checked = selection.has(path);
+    checkbox.disabled = busy;
+    checkbox.setAttribute("aria-label", "Select " + entry.name);
+    checkbox.onchange = () => {
+      if (checkbox.checked) selection.add(path);
+      else selection.delete(path);
+      selectChanged();
+    };
+    addCell(row, checkbox);
+    const nameCell = addCell(row, entry.folder ? "" : entry.name);
+    nameCell.style.paddingInlineStart = (0.55 + depth * 1.25) + "rem";
+    if (entry.folder) {
+      const isOpen = expanded.has(path);
+      const button = document.createElement("button");
+      const indicator = document.createElement("span");
+      indicator.className = "folder-indicator";
+      indicator.textContent = isOpen ? "▾" : "▸";
+      indicator.setAttribute("aria-hidden", "true");
+      const name = document.createElement("span");
+      name.className = "folder-name";
+      name.textContent = entry.name;
+      button.className = "folder";
+      button.dataset.path = path;
+      button.setAttribute("aria-expanded", String(isOpen));
+      button.setAttribute("aria-label", path);
+      button.append(indicator, name);
+      button.onclick = () => toggleFolder(path);
+      nameCell.append(button);
+    }
+    addResult(row, rows.get(path));
+    if (focused?.dataset.path === path) {
+      const replacement = focused.tagName === "BUTTON" ? nameCell.firstElementChild : checkbox;
+      replacement?.focus({preventScroll: true});
+    }
+    if (entry.folder && expanded.has(path)) renderBranch(body, path, depth + 1, focused);
+  }
+}
+
+function renderFolder() {
+  const body = byId("entries");
+  const focused = body.contains(document.activeElement) ? document.activeElement : null;
+  body.replaceChildren();
+  renderBranch(body, "", 0, focused);
+  updateButtons();
+}
+
+async function loadFolder(path) {
+  if (!folders.has(path) || folders.get(path)?.error) {
+    folders.set(path, null);
+    renderFolder();
+    try {
+      folders.set(path, await request("/folder?path=" + encodeURIComponent(path)));
+    } catch (error) {
+      folders.set(path, {error: error.message || "Cannot open this folder."});
+    }
+  }
+  renderFolder();
+}
+
+function toggleFolder(path) {
+  if (expanded.delete(path)) {
+    renderFolder();
+    return;
+  }
+  expanded.add(path);
+  return loadFolder(path);
+}
+
+async function run(action, payload) {
+  busy = true;
+  snapshot = null;
+  updateButtons();
+  const progress = byId("progress");
+  const activity = byId("activity");
+  activity.hidden = false;
+  progress.removeAttribute("value");
+  byId("message").textContent = "Starting";
+  byId("detail").textContent = "";
+  byId("messages").textContent = "";
+  try {
+    const {id} = await request("/" + action, {
+      method: "POST", headers: {"Content-Type": "application/json", "X-Backup-Token": "__CSRF__"},
+      body: JSON.stringify(payload)
+    });
+    for (;;) {
+      const state = await request("/job?id=" + encodeURIComponent(id));
+      if (state.error) throw new Error(state.error);
+      if (!state.running) {
+        snapshot = state.snapshot;
+        rows = new Map(state.rows.map(row => [row.path, row]));
+        const body = byId("summaries");
+        body.replaceChildren();
+        for (const result of rows.values()) {
+          const row = body.insertRow();
+          addCell(row, result.path);
+          addResult(row, result);
+        }
+        byId("results").hidden = false;
+        byId("messages").textContent = state.messages.join("\n") || "Scan complete.";
+        break;
+      }
+      byId("message").textContent = state.message;
+      const amount = state.total && action === "copy" ? " · " + size(state.done) + " / " + size(state.total) : "";
+      byId("detail").textContent = (state.detail || "") + amount;
+      if (state.total) {
+        progress.max = state.total;
+        progress.value = state.done;
+      } else {
+        progress.removeAttribute("value");
+      }
+      await new Promise(resolve => setTimeout(resolve, 400));
+    }
+  } catch (error) {
+    byId("messages").textContent = error.message;
+  } finally {
+    activity.hidden = true;
+    busy = false;
+    renderFolder();
+  }
+}
+
+byId("clear").onclick = () => { selection.clear(); selectChanged(); renderFolder(); };
+byId("scan").onclick = () => run("scan", {paths: [...selection]});
+byId("copy").onclick = () => run("copy", {snapshot});
+byId("source-search").oninput = event => searchFolder("", event.currentTarget);
+loadFolder("");
+</script>
+</body>
+</html>
