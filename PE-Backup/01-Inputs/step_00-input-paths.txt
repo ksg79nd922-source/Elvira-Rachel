@@ -1,5 +1,6 @@
-# Paste the source and backup folders from Windows File Explorer after the equals sign.
-# Leave report_dir blank to use 02-Reports.
+# Optional: set paths here to skip the first-launch prompts or change saved paths.
+# Paste the folders from Windows File Explorer after the equals signs.
+# For a new configuration, leave report_dir blank to use 02-Reports.
 source_root=
 backup_root=
 report_dir=

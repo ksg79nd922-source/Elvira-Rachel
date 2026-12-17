@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FIELDS = ("source_root", "backup_root", "report_dir")
+PROMPTS = {"source_root": "Source folder to back up", "backup_root": "Destination backup folder"}
 
 
 def normalize_path(value: str) -> str:
@@ -33,7 +34,20 @@ def read_inputs(path: Path) -> dict[str, str]:
     return {key: value for key, value in values.items() if value}
 
 
-def prepare(root: Path) -> Path:
+def ask_for_folder(key: str, inputs: Path) -> str:
+    while True:
+        value = normalize_path(input(f"{PROMPTS[key]}: "))
+        path = Path(value)
+        try:
+            if value and (not path.drive or path.is_absolute()) and (inputs / path).is_dir():
+                return value
+        except OSError as error:
+            print(f"Cannot open this folder: {error}")
+            continue
+        print("Paste the full path to an existing, accessible folder.")
+
+
+def prepare(root: Path, prompt: bool = False) -> Path:
     inputs = root / "01-Inputs"
     reports = root / "02-Reports"
     inputs.mkdir(exist_ok=True)
@@ -54,8 +68,14 @@ def prepare(root: Path) -> Path:
     if not isinstance(values, dict):
         raise ValueError("config.json must contain a JSON object")
 
+    prompted = False
     for key in FIELDS:
         value = overrides.get(key, values.get(key, "../02-Reports" if key == "report_dir" else ""))
+        if prompt and key in PROMPTS and isinstance(value, str) and not normalize_path(value):
+            if not prompted:
+                print("PE Backup first-time setup. Paste both folder paths from File Explorer.")
+                prompted = True
+            value = ask_for_folder(key, inputs)
         if not isinstance(value, str) or not normalize_path(value):
             raise ValueError(f"Enter {key} in 01-Inputs/step_00-input-paths.txt")
         value = normalize_path(value)
@@ -101,7 +121,10 @@ def main() -> int:
     parser.add_argument("--launch", action="store_true")
     args = parser.parse_args()
     try:
-        config = prepare(ROOT)
+        config = prepare(ROOT, prompt=args.launch)
+    except (EOFError, KeyboardInterrupt):
+        print("\nSetup cancelled.")
+        return 1
     except (OSError, ValueError) as error:
         print(f"Configuration error: {error}", file=sys.stderr)
         return 1

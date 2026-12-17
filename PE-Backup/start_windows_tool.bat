@@ -13,7 +13,7 @@ if errorlevel 1 (
 )
 if errorlevel 1 (
   echo.
-  echo Edit 01-Inputs\step_00-input-paths.txt if the paths need correcting.
+  echo Review the error above. You can update saved paths in 01-Inputs\step_00-input-paths.txt.
   pause
   popd
   exit /b 1
